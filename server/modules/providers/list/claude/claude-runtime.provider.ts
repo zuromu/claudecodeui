@@ -1215,6 +1215,9 @@ async function queryClaudeSDK(
   // True while the process is being held open for background work, so a later
   // `result` can be recognised as that work reporting back.
   let heldForBackgroundWork = false;
+  // Set by a compact boundary; the summary the CLI streams right after it is a
+  // synthetic user message that only the transcript marks `isCompactSummary`.
+  let compactSummaryPending = false;
   // Set once a turn publishes a budget read from an assistant message, so the
   // turn-ending `result` is only mined for usage when nothing better arrived.
   let assistantBudgetSent = false;
@@ -1680,8 +1683,26 @@ async function queryClaudeSDK(
         continue;
       }
 
+      // The summary a compaction leaves in the stream is a synthetic user
+      // message, marked `isCompactSummary` only in the transcript. The
+      // boundary arms this, and the next user message it describes is marked
+      // here, so the live row folds into the compaction row exactly like its
+      // history copy instead of showing as a giant user bubble. Any other
+      // message in between disarms it.
+      let liveMessage = message;
+      if (message.type === 'system' && message.subtype === 'compact_boundary') {
+        compactSummaryPending = true;
+      } else if (compactSummaryPending && message.type === 'user') {
+        compactSummaryPending = false;
+        if (message.isSynthetic === true && !message.parent_tool_use_id) {
+          liveMessage = { ...message, isCompactSummary: true };
+        }
+      } else if (compactSummaryPending && (message.type === 'assistant' || message.type === 'result')) {
+        compactSummaryPending = false;
+      }
+
       // Transform and normalize message via adapter
-      const transformedMessage = transformMessage(message);
+      const transformedMessage = transformMessage(liveMessage);
       const sid = capturedSessionId || sessionId || null;
 
       // Use adapter to normalize SDK events into NormalizedMessage[]
