@@ -2150,6 +2150,81 @@ test('synchronizeFile does NOT treat "Untitled Claude Session" in DB as a real c
 // Edge cases
 // ---------------------------------------------------------------------------
 
+test('synchronizeFile dates a session from its last conversation entry, not the JSONL mtime', { concurrency: false }, async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'claude-sync-updated-at-'));
+  const workspacePath = path.join(tmp, 'workspace');
+  await mkdir(workspacePath, { recursive: true });
+  const restoreHomeDir = patchHomeDir(tmp);
+
+  try {
+    const claudeHome = path.join(tmp, '.claude');
+    await mkdir(claudeHome, { recursive: true });
+    await writeFile(path.join(claudeHome, 'history.jsonl'), '', 'utf8');
+
+    // The conversation ends at the head's fixed timestamp; the CLI then keeps
+    // appending bookkeeping rows without a timestamp, which is what bumps the mtime.
+    const filePath = await writeSessionJsonl(workspacePath, 'test-session-1.jsonl', [
+      JSON.stringify({ type: 'permission-mode', permissionMode: 'default', sessionId: 'test-session-1' }),
+      JSON.stringify({ type: 'cost-state', sessionId: 'test-session-1' }),
+      JSON.stringify({ type: 'artifact-autoreact-ledger', sessionId: 'test-session-1' }),
+    ]);
+    assert.notEqual(
+      nodeFs.statSync(filePath).mtime.toISOString(),
+      '2026-07-10T00:00:00.000Z',
+      'the fixture must have an mtime later than its conversation timestamp',
+    );
+
+    await withIsolatedDatabase(async () => {
+      const synchronizer = new ClaudeSessionSynchronizer();
+      const result = await synchronizer.synchronizeFile(filePath);
+
+      assert.ok(result);
+      const session = sessionsDb.getSessionById(result!);
+      assert.equal(session?.updated_at, '2026-07-10T00:00:00.000Z');
+    });
+  } finally {
+    restoreHomeDir();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('synchronizeFile falls back to the JSONL mtime when no conversation entry has a timestamp', { concurrency: false }, async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'claude-sync-mtime-fallback-'));
+  const workspacePath = path.join(tmp, 'workspace');
+  await mkdir(workspacePath, { recursive: true });
+  const restoreHomeDir = patchHomeDir(tmp);
+
+  try {
+    const claudeHome = path.join(tmp, '.claude');
+    await mkdir(claudeHome, { recursive: true });
+    await writeFile(path.join(claudeHome, 'history.jsonl'), '', 'utf8');
+
+    const filePath = path.join(workspacePath, 'test-session-1.jsonl');
+    await writeFile(
+      filePath,
+      [
+        JSON.stringify({ type: 'mode', mode: 'normal', sessionId: 'test-session-1', cwd: '/workspace/demo' }),
+        JSON.stringify({ type: 'permission-mode', permissionMode: 'default', sessionId: 'test-session-1' }),
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const mtime = nodeFs.statSync(filePath).mtime.toISOString();
+
+    await withIsolatedDatabase(async () => {
+      const synchronizer = new ClaudeSessionSynchronizer();
+      const result = await synchronizer.synchronizeFile(filePath);
+
+      assert.ok(result);
+      const session = sessionsDb.getSessionById(result!);
+      assert.equal(session?.updated_at, mtime);
+    });
+  } finally {
+    restoreHomeDir();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
 test('synchronizeFile skips subagent transcripts', { concurrency: false }, async () => {
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'claude-sync-subagent-'));
   const workspacePath = path.join(tmp, 'workspace');

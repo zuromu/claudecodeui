@@ -21,6 +21,76 @@ type ParsedSession = {
 // How much of a transcript's end is searched for Claude's title rows.
 const PROVIDER_TITLE_TAIL_BYTES = 2 * 1024 * 1024;
 
+// How much of a transcript's end is searched for its last conversation entry.
+const CONVERSATION_TIMESTAMP_TAIL_BYTES = 512 * 1024;
+
+/**
+ * Reads the timestamp of the last user or assistant entry of a Claude transcript.
+ *
+ * An idle Claude CLI process keeps appending bookkeeping rows (permission mode,
+ * cost state, ownership) to a session file it still holds open, which bumps the
+ * file's mtime although nothing was said. Indexing that mtime as `updated_at`
+ * makes idle sessions look recent in the sidebar and can un-archive them, so the
+ * last conversational entry wins instead. Only the file tail is read, scanning
+ * backwards, and `undefined` means no such entry was found: the caller should
+ * fall back to the file timestamps.
+ */
+async function readLastConversationTimestamp(filePath: string): Promise<string | undefined> {
+  const handle = await open(filePath, 'r').catch(() => null);
+  if (!handle) {
+    return undefined;
+  }
+
+  try {
+    const { size } = await handle.stat();
+    const length = Math.min(size, CONVERSATION_TIMESTAMP_TAIL_BYTES);
+    if (length === 0) {
+      return undefined;
+    }
+
+    const buffer = Buffer.alloc(length);
+    let filled = 0;
+    while (filled < length) {
+      const { bytesRead } = await handle.read(buffer, filled, length - filled, size - length + filled);
+      if (bytesRead === 0) {
+        break;
+      }
+      filled += bytesRead;
+    }
+
+    const lines = buffer.subarray(0, filled).toString('utf8').split('\n');
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      const line = lines[index].trim();
+      if (!line) {
+        continue;
+      }
+
+      let entry: Record<string, unknown>;
+      try {
+        entry = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        // Only the first line of the tail can be cut in half by the read offset.
+        continue;
+      }
+
+      if (entry.isMeta === true || (entry.type !== 'user' && entry.type !== 'assistant')) {
+        continue;
+      }
+      const timestamp = entry.timestamp;
+      if (typeof timestamp !== 'string' || Number.isNaN(Date.parse(timestamp))) {
+        continue;
+      }
+      return new Date(timestamp).toISOString();
+    }
+  } catch {
+    // An unreadable transcript falls back to the file timestamps.
+  } finally {
+    await handle.close();
+  }
+
+  return undefined;
+}
+
 /**
  * Session indexer for Claude transcript artifacts.
  */
@@ -104,6 +174,7 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
    */
   private async indexSession(parsed: ParsedSession, filePath: string): Promise<string | null> {
     const timestamps = await readFileTimestamps(filePath);
+    const conversationUpdatedAt = await readLastConversationTimestamp(filePath);
     if (this.skipRetiredTranscript(parsed.sessionId, filePath)) {
       return null;
     }
@@ -114,7 +185,7 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
       parsed.projectPath,
       parsed.sessionName,
       timestamps.createdAt,
-      timestamps.updatedAt,
+      conversationUpdatedAt ?? timestamps.updatedAt,
       filePath
     );
   }
