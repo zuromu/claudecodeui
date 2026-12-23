@@ -21,6 +21,74 @@ type ParsedSession = {
 // How much of a transcript's end is searched for Claude's title rows.
 const PROVIDER_TITLE_TAIL_BYTES = 2 * 1024 * 1024;
 
+// How much of a transcript's end is searched for its last conversation row.
+const LAST_CONVERSATION_TAIL_BYTES = 512 * 1024;
+
+/**
+ * Returns the timestamp of the last user or assistant row of a Claude
+ * transcript, or undefined when its tail has none.
+ *
+ * The file mtime also moves when an idle CLI process appends bookkeeping rows
+ * (permission-mode, cost-state, artifact ledgers, ...) to a conversation that
+ * nobody touched, so the mtime cannot order sessions by when they were last
+ * talked to. Only a conversation row dates a session; meta rows (isMeta) are
+ * local-command echoes, not conversation. The read is bounded to the file tail,
+ * and the caller falls back to the mtime when nothing is found.
+ */
+async function readLastConversationTimestamp(filePath: string): Promise<string | undefined> {
+  let content: string;
+  try {
+    const handle = await open(filePath, 'r');
+    try {
+      const { size } = await handle.stat();
+      // One byte more than the tail: when that byte is a line break, the tail
+      // starts on a whole row, and the cut below keeps it.
+      const start = Math.max(0, size - LAST_CONVERSATION_TAIL_BYTES - 1);
+      const buffer = Buffer.alloc(size - start);
+      await handle.read(buffer, 0, buffer.length, start);
+      content = buffer.toString('utf8');
+      if (start > 0) {
+        // Drop what is left of the row the read started in.
+        content = content.slice(content.indexOf('\n') + 1);
+      }
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    // Missing or unreadable transcripts keep sync going with the mtime.
+    return undefined;
+  }
+
+  const lines = content.split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index]?.trim();
+    if (!line) {
+      continue;
+    }
+
+    let data: Record<string, unknown>;
+    try {
+      data = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      // A row can be half-written while the CLI is streaming into the file.
+      continue;
+    }
+
+    if (data.isMeta === true || (data.type !== 'user' && data.type !== 'assistant')) {
+      continue;
+    }
+    if (typeof data.timestamp !== 'string') {
+      continue;
+    }
+    const timestamp = new Date(data.timestamp);
+    if (!Number.isNaN(timestamp.getTime())) {
+      return timestamp.toISOString();
+    }
+  }
+
+  return undefined;
+}
+
 /**
  * Session indexer for Claude transcript artifacts.
  */
@@ -104,6 +172,7 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
    */
   private async indexSession(parsed: ParsedSession, filePath: string): Promise<string | null> {
     const timestamps = await readFileTimestamps(filePath);
+    const lastConversationAt = await readLastConversationTimestamp(filePath);
     if (this.skipRetiredTranscript(parsed.sessionId, filePath)) {
       return null;
     }
@@ -114,7 +183,7 @@ export class ClaudeSessionSynchronizer implements IProviderSessionSynchronizer {
       parsed.projectPath,
       parsed.sessionName,
       timestamps.createdAt,
-      timestamps.updatedAt,
+      lastConversationAt ?? timestamps.updatedAt,
       filePath
     );
   }
