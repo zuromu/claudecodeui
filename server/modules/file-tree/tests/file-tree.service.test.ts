@@ -106,8 +106,10 @@ test('listProjectFiles applies gitignore alongside hard directory exclusions', a
   const fileSystem = createFakeFileSystem({
     access: async () => undefined,
     readTextFile: async (filePath) => {
-      assert.equal(filePath, path.join(projectRoot, '.gitignore'));
-      return '*.log';
+      if (filePath === path.join(projectRoot, '.gitignore')) {
+        return '*.log';
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
     },
     openDirectory: createDirectoryReader((directoryPath) => {
       readDirectories.push(directoryPath);
@@ -166,8 +168,10 @@ test('listProjectFiles excludes gitignored entries only when requested', async (
   const fileSystem = createFakeFileSystem({
     access: async () => undefined,
     readTextFile: async (filePath) => {
-      assert.equal(filePath, path.join(projectRoot, '.gitignore'));
-      return ['*.log', '!keep.log', 'cache/', 'src/generated.ts'].join('\n');
+      if (filePath === path.join(projectRoot, '.gitignore')) {
+        return ['*.log', '!keep.log', 'cache/', 'src/generated.ts'].join('\n');
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
     },
     openDirectory: createDirectoryReader((directoryPath) => {
       readDirectories.push(directoryPath);
@@ -203,6 +207,53 @@ test('listProjectFiles excludes gitignored entries only when requested', async (
   assert.deepEqual(tree.map((entry) => entry.name), ['src', '.gitignore', 'keep.log']);
   assert.deepEqual(tree[0]?.children?.map((entry) => entry.name), ['index.ts']);
   assert.equal(readDirectories.includes(cacheDirectory), false);
+});
+
+test('listProjectFiles honors nested gitignore files when requested', async () => {
+  const projectRoot = path.resolve('file-tree-test-project');
+  const dataDirectory = path.join(projectRoot, 'data');
+  const sourceDirectory = path.join(projectRoot, 'src');
+  const readDirectories: string[] = [];
+  const fileSystem = createFakeFileSystem({
+    access: async () => undefined,
+    readTextFile: async (filePath) => {
+      if (filePath === path.join(dataDirectory, '.gitignore')) {
+        return ['/*', '!.gitkeep'].join('\n');
+      }
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    },
+    openDirectory: createDirectoryReader((directoryPath) => {
+      readDirectories.push(directoryPath);
+      if (directoryPath === projectRoot) {
+        return [
+          createDirectoryEntry('data', true),
+          createDirectoryEntry('src', true),
+        ];
+      }
+      if (directoryPath === dataDirectory) {
+        return [
+          createDirectoryEntry('.gitkeep', false),
+          createDirectoryEntry('big-1.txt', false),
+          createDirectoryEntry('big-2.txt', false),
+        ];
+      }
+      if (directoryPath === sourceDirectory) {
+        return [createDirectoryEntry('index.ts', false)];
+      }
+      return [];
+    }),
+    lstat: async (candidatePath) => createStats(
+      candidatePath === dataDirectory || candidatePath === sourceDirectory,
+      0o755,
+    ),
+  });
+  const service = createFileTreeService(createDependencies(fileSystem, projectRoot));
+
+  const tree = await service.listProjectFiles('project-1', { respectGitignore: true });
+
+  assert.deepEqual(tree.map((entry) => entry.name), ['data', 'src']);
+  assert.deepEqual(tree[0]?.children?.map((entry) => entry.name), ['.gitkeep']);
+  assert.deepEqual(tree[1]?.children?.map((entry) => entry.name), ['index.ts']);
 });
 
 test('listProjectFiles falls back to conventional directory names when no gitignore exists', async () => {

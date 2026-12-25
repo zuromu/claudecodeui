@@ -172,6 +172,25 @@ function createGitignoreEntryFilter(
   };
 }
 
+async function resolveGitignoreFilter(
+  directoryPath: string,
+  parentFilter: FileTreeEntryFilter,
+  fileSystem: FileTreeServiceDependencies['fileSystem'],
+  logger: FileTreeServiceDependencies['logger'],
+): Promise<FileTreeEntryFilter> {
+  try {
+    const gitignoreContent = await fileSystem.readTextFile(path.join(directoryPath, '.gitignore'));
+    const nestedFilter = createGitignoreEntryFilter(directoryPath, gitignoreContent);
+    return (entryPath, isDirectory) => parentFilter(entryPath, isDirectory)
+      && nestedFilter(entryPath, isDirectory);
+  } catch (error) {
+    if (readErrorCode(error) !== 'ENOENT') {
+      logger.error(`Error reading .gitignore in "${directoryPath}"`, error);
+    }
+    return parentFilter;
+  }
+}
+
 /**
  * Creates File Tree workflows for the module composition root and route tests.
  * Every filesystem, project, workspace, environment, and logging dependency is
@@ -251,6 +270,7 @@ export function createFileTreeService(dependencies: FileTreeServiceDependencies)
     currentDepth = 0,
     includeEntry: FileTreeEntryFilter = includeEntryByFallbackDirectoryNames,
     remainingEntries = { value: MAXIMUM_FILE_TREE_ENTRIES },
+    respectGitignore = false,
   ): Promise<FileTreeNode[]> {
     const visibleEntries = await collectVisibleEntries(directoryPath, includeEntry, remainingEntries);
 
@@ -297,12 +317,16 @@ export function createFileTreeService(dependencies: FileTreeServiceDependencies)
       const isForbiddenSystemDir = FORBIDDEN_WORKSPACE_PATHS.includes(normalizeProjectPath(itemPath));
 
       if (entry.isDirectory() && currentDepth < maximumDepth && !isForbiddenSystemDir) {
+        const childIncludeEntry = respectGitignore
+          ? await resolveGitignoreFilter(itemPath, includeEntry, fileSystem, dependencies.logger)
+          : includeEntry;
         item.children = await buildFileTree(
           itemPath,
           maximumDepth,
           currentDepth + 1,
-          includeEntry,
+          childIncludeEntry,
           remainingEntries,
+          respectGitignore,
         );
       }
 
@@ -516,7 +540,8 @@ export function createFileTreeService(dependencies: FileTreeServiceDependencies)
       }
 
       let includeEntry: FileTreeEntryFilter | undefined;
-      if (options?.respectGitignore) {
+      const respectGitignore = options?.respectGitignore === true;
+      if (respectGitignore) {
         try {
           const gitignoreContent = await fileSystem.readTextFile(path.join(projectRoot, '.gitignore'));
           includeEntry = createGitignoreEntryFilter(projectRoot, gitignoreContent);
@@ -527,7 +552,7 @@ export function createFileTreeService(dependencies: FileTreeServiceDependencies)
         }
       }
 
-      return buildFileTree(projectRoot, 10, 0, includeEntry);
+      return buildFileTree(projectRoot, 10, 0, includeEntry, { value: MAXIMUM_FILE_TREE_ENTRIES }, respectGitignore);
     },
 
     async createEntry(input) {
