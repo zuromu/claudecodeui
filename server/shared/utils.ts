@@ -14,6 +14,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { createZstdDecompress } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 import spawn from 'cross-spawn';
@@ -1280,21 +1281,22 @@ export function sanitizeLeafDirectoryName(inputName: string, label = 'directory 
  */
 export async function findFilesRecursivelyCreatedAfter(
   rootDir: string,
-  extension: string,
+  extension: string | string[],
   lastScanAt: Date | null,
   fileList: string[] = []
 ): Promise<string[]> {
+  const extensions = Array.isArray(extension) ? extension : [extension];
   try {
     const entries = await readdir(rootDir, { withFileTypes: true });
     for (const entry of entries) {
       const fullPath = path.join(rootDir, entry.name);
 
       if (entry.isDirectory()) {
-        await findFilesRecursivelyCreatedAfter(fullPath, extension, lastScanAt, fileList);
+        await findFilesRecursivelyCreatedAfter(fullPath, extensions, lastScanAt, fileList);
         continue;
       }
 
-      if (!entry.isFile() || !entry.name.endsWith(extension)) {
+      if (!entry.isFile() || !extensions.some((ext) => entry.name.endsWith(ext))) {
         continue;
       }
 
@@ -1397,7 +1399,10 @@ export async function extractFirstValidJsonlData<T>(
   extractor: (parsedJson: unknown) => T | null | undefined
 ): Promise<T | null> {
   const fileStream = fs.createReadStream(filePath);
-  const lineReader = readline.createInterface({ input: fileStream, crlfDelay: Infinity });
+  const input = filePath.endsWith('.zst')
+    ? fileStream.pipe(createZstdDecompress())
+    : fileStream;
+  const lineReader = readline.createInterface({ input, crlfDelay: Infinity });
 
   try {
     for await (const line of lineReader) {
@@ -1426,6 +1431,9 @@ export async function extractFirstValidJsonlData<T>(
     // Close on every exit (match, no match, or stream error) so a malformed
     // artifact cannot leak the file descriptor across repeated watcher scans.
     lineReader.close();
+    if ('destroy' in input && input !== fileStream) {
+      (input as import('node:stream').Readable).destroy();
+    }
     fileStream.close();
   }
 

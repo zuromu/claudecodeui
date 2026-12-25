@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { zstdCompressSync } from 'node:zlib';
 
 import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
 import { CodexSessionSynchronizer } from '@/modules/providers/list/codex/codex-session-synchronizer.provider.js';
@@ -604,6 +605,75 @@ test('Codex history restores user prompts from typed item_completed rows', { con
       assert.equal(users.length, 1, 'the wire user echo must not duplicate the typed prompt');
       assert.equal(users[0]?.content, prompt);
       assert.equal(images?.[0]?.path, '/tmp/prompt-picture.png');
+    });
+  } finally {
+    restoreHomeDir();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+
+test('Codex synchronizer indexes compressed .jsonl.zst rollout files', { concurrency: false }, async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'codex-session-sync-zst-'));
+  const workspacePath = path.join(tempRoot, 'workspace');
+  await mkdir(workspacePath, { recursive: true });
+  const restoreHomeDir = patchHomeDir(tempRoot);
+
+  try {
+    const sessionsDir = path.join(tempRoot, '.codex', 'sessions', '2026', '07', '07');
+    await mkdir(sessionsDir, { recursive: true });
+
+    const codexSessionId = 'codex-zst-1';
+    const rollout = [
+      JSON.stringify({ type: 'session_meta', payload: { id: codexSessionId, cwd: workspacePath } }),
+      JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'Hello from compressed rollout' } }),
+      JSON.stringify({ type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1', last_agent_message: 'Compressed reply' } }),
+    ].join('\n') + '\n';
+    const filePath = path.join(sessionsDir, `rollout-${codexSessionId}.jsonl.zst`);
+    await writeFile(filePath, zstdCompressSync(Buffer.from(rollout, 'utf8')));
+
+    await withIsolatedDatabase(async () => {
+      const synchronizer = new CodexSessionSynchronizer();
+      const processed = await synchronizer.synchronize();
+
+      assert.equal(processed, 1);
+      const session = sessionsDb.getSessionByProviderSessionId(codexSessionId);
+      assert.ok(session);
+      assert.equal(session?.jsonl_path, filePath);
+      assert.equal(session?.custom_name, 'Compressed reply');
+    });
+  } finally {
+    restoreHomeDir();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('Codex synchronizer accepts a compressed rollout path in synchronizeFile', { concurrency: false }, async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'codex-session-sync-zst-file-'));
+  const workspacePath = path.join(tempRoot, 'workspace');
+  await mkdir(workspacePath, { recursive: true });
+  const restoreHomeDir = patchHomeDir(tempRoot);
+
+  try {
+    const sessionsDir = path.join(tempRoot, '.codex', 'sessions', '2026', '07', '07');
+    await mkdir(sessionsDir, { recursive: true });
+
+    const codexSessionId = 'codex-zst-2';
+    const rollout = [
+      JSON.stringify({ type: 'session_meta', payload: { id: codexSessionId, cwd: workspacePath } }),
+      JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'Hello' } }),
+    ].join('\n') + '\n';
+    const filePath = path.join(sessionsDir, `rollout-${codexSessionId}.jsonl.zst`);
+    await writeFile(filePath, zstdCompressSync(Buffer.from(rollout, 'utf8')));
+
+    await withIsolatedDatabase(async () => {
+      const synchronizer = new CodexSessionSynchronizer();
+      const sessionId = await synchronizer.synchronizeFile(filePath);
+
+      assert.equal(sessionId, codexSessionId);
+      const session = sessionsDb.getSessionByProviderSessionId(codexSessionId);
+      assert.ok(session);
+      assert.equal(session?.jsonl_path, filePath);
     });
   } finally {
     restoreHomeDir();

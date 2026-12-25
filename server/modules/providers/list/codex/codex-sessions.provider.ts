@@ -2,6 +2,7 @@ import fsSync from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
+import { createZstdDecompress } from 'node:zlib';
 
 import { sessionsDb } from '@/modules/database/index.js';
 import { codexAppServer } from '@/modules/providers/list/codex/codex-app-server.client.js';
@@ -160,12 +161,14 @@ async function readCodexLiveTurnIds(filePath: string): Promise<string[]> {
 async function findCodexHistorySource(filePath: string, threadId: string): Promise<string | null> {
   const indexed = sessionsDb.getSessionByProviderSessionId(threadId);
   if (indexed?.provider === PROVIDER && indexed.jsonl_path) {
-    try {
-      if ((await fsp.stat(indexed.jsonl_path)).isFile()) {
-        return indexed.jsonl_path;
+    for (const candidate of [indexed.jsonl_path, `${indexed.jsonl_path}.zst`]) {
+      try {
+        if ((await fsp.stat(candidate)).isFile()) {
+          return candidate;
+        }
+      } catch {
+        // The native CLI can archive or compress a rollout without updating the app row.
       }
-    } catch {
-      // The native CLI can archive a rollout without updating the app row.
     }
   }
 
@@ -174,7 +177,10 @@ async function findCodexHistorySource(filePath: string, threadId: string): Promi
     if (path.basename(directory) === 'sessions' || path.basename(directory) === 'archived_sessions') {
       const home = path.dirname(directory);
       for (const storage of ['sessions', 'archived_sessions']) {
-        const found = await findFileWithSuffix(path.join(home, storage), `-${threadId}.jsonl`, 3);
+        const found = await findFileWithSuffix(path.join(home, storage), [
+          `-${threadId}.jsonl`,
+          `-${threadId}.jsonl.zst`,
+        ], 3);
         if (found) return found;
       }
       break;
@@ -201,8 +207,9 @@ async function* readCodexRolloutLines(
       code: 'CODEX_HISTORY_SOURCE_INVALID', statusCode: 502,
     });
   }
+  const isCompressed = canonicalPath.endsWith('.zst');
   if (endByteOffset !== undefined) {
-    if ((await fsp.stat(canonicalPath)).size < endByteOffset) {
+    if (!isCompressed && (await fsp.stat(canonicalPath)).size < endByteOffset) {
       throw new AppError('The source transcript is shorter than the Codex fork snapshot.', {
         code: 'CODEX_HISTORY_SOURCE_INVALID', statusCode: 502,
       });
@@ -210,10 +217,11 @@ async function* readCodexRolloutLines(
     if (endByteOffset === 0) return;
   }
   const nextAncestors = new Set(ancestors).add(canonicalPath);
-  const stream = fsSync.createReadStream(canonicalPath, {
-    ...(endByteOffset !== undefined ? { end: endByteOffset - 1 } : {}),
+  const rawStream = fsSync.createReadStream(canonicalPath, {
+    ...(!isCompressed && endByteOffset !== undefined ? { end: endByteOffset - 1 } : {}),
   });
-  const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  const input = isCompressed ? rawStream.pipe(createZstdDecompress()) : rawStream;
+  const lines = readline.createInterface({ input, crlfDelay: Infinity });
   let readMetadata = false;
   try {
     for await (const line of lines) {
@@ -247,7 +255,10 @@ async function* readCodexRolloutLines(
     }
   } finally {
     lines.close();
-    stream.destroy();
+    if (input !== rawStream) {
+      (input as import('node:stream').Readable).destroy();
+    }
+    rawStream.destroy();
   }
 }
 
@@ -1000,11 +1011,11 @@ async function findCodexSubagentRollout(
   parentFilePath: string,
   agentThreadId: string,
 ): Promise<string | null> {
-  const suffix = `-${agentThreadId}.jsonl`;
+  const suffixes = [`-${agentThreadId}.jsonl`, `-${agentThreadId}.jsonl.zst`];
   let directory = path.dirname(parentFilePath);
 
   for (let level = 0; level <= SUBAGENT_LOOKUP_PARENT_LEVELS; level += 1) {
-    const match = await findFileWithSuffix(directory, suffix, level === 0 ? 0 : level);
+    const match = await findFileWithSuffix(directory, suffixes, level === 0 ? 0 : level);
     if (match) {
       return match;
     }
@@ -1018,8 +1029,13 @@ async function findCodexSubagentRollout(
   return null;
 }
 
-/** Depth-limited search for a file whose name ends with `suffix`. */
-async function findFileWithSuffix(directory: string, suffix: string, depth: number): Promise<string | null> {
+/** Depth-limited search for a file whose name ends with one of `suffixes`. */
+async function findFileWithSuffix(
+  directory: string,
+  suffix: string | string[],
+  depth: number,
+): Promise<string | null> {
+  const suffixes = Array.isArray(suffix) ? suffix : [suffix];
   let entries;
   try {
     entries = await fsp.readdir(directory, { withFileTypes: true });
@@ -1033,7 +1049,7 @@ async function findFileWithSuffix(directory: string, suffix: string, depth: numb
       subdirectories.push(path.join(directory, entry.name));
       continue;
     }
-    if (entry.name.endsWith(suffix)) {
+    if (suffixes.some((value) => entry.name.endsWith(value))) {
       return path.join(directory, entry.name);
     }
   }
@@ -1043,7 +1059,7 @@ async function findFileWithSuffix(directory: string, suffix: string, depth: numb
   }
 
   for (const subdirectory of subdirectories) {
-    const match = await findFileWithSuffix(subdirectory, suffix, depth - 1);
+    const match = await findFileWithSuffix(subdirectory, suffixes, depth - 1);
     if (match) {
       return match;
     }
@@ -1072,13 +1088,14 @@ async function readCodexSubagentTranscript(filePath: string): Promise<CodexSubag
   const pendingResults = new Map<string, SubagentActivity>();
 
   let fileStream;
+  let rl;
   try {
     fileStream = fsSync.createReadStream(filePath);
+    const input = filePath.endsWith('.zst') ? fileStream.pipe(createZstdDecompress()) : fileStream;
+    rl = readline.createInterface({ input, crlfDelay: Infinity });
   } catch {
     return transcript;
   }
-
-  const rl = readline.createInterface({ input: fileStream, crlfDelay: Infinity });
 
   for await (const line of rl) {
     if (!line.trim()) {

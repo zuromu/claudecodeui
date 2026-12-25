@@ -110,7 +110,7 @@ function isWatcherTargetFile(provider: LLMProvider, filePath: string): boolean {
     return path.basename(filePath) === 'opencode.db';
   }
 
-  return filePath.endsWith('.jsonl');
+  return filePath.endsWith('.jsonl') || filePath.endsWith('.jsonl.zst');
 }
 
 function clearPendingWatcherFlushTimer(): void {

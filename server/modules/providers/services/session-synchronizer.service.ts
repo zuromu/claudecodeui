@@ -42,6 +42,14 @@ const pruneOrphanedSessions = async (): Promise<number> => {
       continue;
     }
 
+    // Codex may compress a rollout in place (.jsonl -> .jsonl.zst). Treat the
+    // compressed counterpart as the same transcript so a routine sync does not
+    // drop an indexed session that is still on disk.
+    const compressedCounterpart = jsonlPath.endsWith('.jsonl') ? `${jsonlPath}.zst` : null;
+    if (compressedCounterpart && await pathExists(compressedCounterpart)) {
+      continue;
+    }
+
     const directory = path.dirname(jsonlPath);
     let directoryExists = knownDirectoryExists.get(directory);
     if (directoryExists === undefined) {

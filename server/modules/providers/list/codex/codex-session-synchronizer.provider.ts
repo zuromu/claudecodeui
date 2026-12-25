@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { readFile } from 'node:fs/promises';
+import { zstdDecompressSync } from 'node:zlib';
 
 import { sessionsDb } from '@/modules/database/index.js';
 import {
@@ -32,12 +33,16 @@ export class CodexSessionSynchronizer implements IProviderSessionSynchronizer {
     const nameMap = await buildLookupMap(path.join(this.codexHome, 'session_index.jsonl'), 'id', 'thread_name');
     const files = await findFilesRecursivelyCreatedAfter(
       path.join(this.codexHome, 'sessions'),
-      '.jsonl',
+      ['.jsonl', '.jsonl.zst'],
       since ?? null
+    );
+    const plainFiles = new Set(files.filter((filePath) => filePath.endsWith('.jsonl')));
+    const dedupedFiles = files.filter(
+      (filePath) => !filePath.endsWith('.jsonl.zst') || !plainFiles.has(filePath.slice(0, -'.zst'.length))
     );
 
     let processed = 0;
-    for (const filePath of files) {
+    for (const filePath of dedupedFiles) {
       const parsed = await this.processSessionFile(filePath, nameMap);
       if (!parsed) {
         continue;
@@ -72,7 +77,7 @@ export class CodexSessionSynchronizer implements IProviderSessionSynchronizer {
    * Parses and upserts one Codex session JSONL file.
    */
   async synchronizeFile(filePath: string): Promise<string | null> {
-    if (!filePath.endsWith('.jsonl')) {
+    if (!filePath.endsWith('.jsonl') && !filePath.endsWith('.jsonl.zst')) {
       return null;
     }
 
@@ -175,7 +180,8 @@ export class CodexSessionSynchronizer implements IProviderSessionSynchronizer {
 
   private async extractLastAgentMessageFromEnd(filePath: string): Promise<string | undefined> {
     try {
-      const content = await readFile(filePath, 'utf8');
+      const buffer = await readFile(filePath);
+      const content = (filePath.endsWith('.zst') ? zstdDecompressSync(buffer) : buffer).toString('utf8');
       const lines = content.split(/\r?\n/);
 
       for (let index = lines.length - 1; index >= 0; index -= 1) {
